@@ -20,8 +20,12 @@
 #include <string.h>
 #include <time.h>
 
+#include <algorithm>
+#include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <filesystem>
+#include <random>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -30,6 +34,23 @@
 namespace ghost {
 
 namespace fs = std::filesystem;
+
+namespace {
+
+const char kTempMarker[] = ".tmp-";
+
+// Unique across processes and threads sharing one cache directory.
+std::string uniqueTempSuffix() {
+  static std::atomic<uint64_t> counter{0};
+  std::random_device rd;
+  uint64_t r = (uint64_t(rd()) << 32) | rd();
+  r ^= uint64_t(std::chrono::steady_clock::now().time_since_epoch().count());
+  std::ostringstream s;
+  s << kTempMarker << std::hex << r << '-' << counter++;
+  return s.str();
+}
+
+}  // namespace
 
 std::string CompilerOptions::buildFlags() const {
   std::ostringstream result;
@@ -89,8 +110,11 @@ void BinaryCache::makeDigest(Digest& d, const implementation::Device& dev,
 bool BinaryCache::purgeFiles(const fs::path& dirname, int days) {
   std::error_code ec;
   if (!fs::is_directory(dirname, ec)) return true;
-  auto cutoff = fs::file_time_type::clock::now() -
-                std::chrono::hours(24 * static_cast<int64_t>(days));
+  auto now = fs::file_time_type::clock::now();
+  auto cutoff = now - std::chrono::hours(24 * static_cast<int64_t>(days));
+  // Staging files are renamed away within moments of being written; one
+  // that lingers was orphaned by a crashed writer.
+  auto tempCutoff = std::max(cutoff, now - std::chrono::hours(1));
   for (const auto& entry : fs::directory_iterator(dirname, ec)) {
     if (ec) break;
     auto mtime = fs::last_write_time(entry.path(), ec);
@@ -98,7 +122,9 @@ bool BinaryCache::purgeFiles(const fs::path& dirname, int days) {
       ec.clear();
       continue;
     }
-    if (mtime < cutoff) {
+    bool isTemp =
+        entry.path().filename().string().find(kTempMarker) != std::string::npos;
+    if (mtime < (isTemp ? tempCutoff : cutoff)) {
       fs::remove(entry.path(), ec);
       ec.clear();
     }
@@ -175,9 +201,18 @@ void BinaryCache::saveBinaries(const implementation::Device& dev,
       cachePath / f.get().substr(0, GHOST_DIGEST_FILENAME_LENGTH);
   std::error_code ec;
   fs::create_directories(cachePath, ec);
-  FileWrapper file;
-  file = fopen(filePath.string().c_str(), "wb");
-  if (file.okay()) {
+
+  // Several processes may share cachePath with no lock, so never write the
+  // final path in place: stage the entry under a unique name and rename it
+  // over the target, so a reader sees a whole old file or a whole new one.
+  // Any failure is just a missed save.
+  fs::path tmpPath = filePath;
+  tmpPath += uniqueTempSuffix();
+  bool ok = false;
+  try {
+    FileWrapper file;
+    file = fopen(tmpPath.string().c_str(), "wb");
+    if (!file.okay()) return;
     uint8_t digest[Digest::length];
     d.get(digest);
     file.write(digest, sizeof(digest));
@@ -198,6 +233,14 @@ void BinaryCache::saveBinaries(const implementation::Device& dev,
     for (i = 0; i < binaries.size(); i++) {
       file.write(binaries[i], sizes[i]);
     }
+    ok = file.close();
+  } catch (...) {
   }
+  if (ok) {
+    // Fails on Windows while another process has the target open.
+    fs::rename(tmpPath, filePath, ec);
+    ok = !ec;
+  }
+  if (!ok) fs::remove(tmpPath, ec);
 }
 }  // namespace ghost

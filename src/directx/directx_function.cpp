@@ -395,38 +395,12 @@ LibraryDirectX::LibraryDirectX(const DeviceDirectX& dev) : _dev(dev) {}
 
 LibraryDirectX::~LibraryDirectX() {}
 
-void LibraryDirectX::loadFromCache(const void* data, size_t length,
-                                   const CompilerOptions& options) {
-  auto& cache = _dev.binaryCache();
-  if (!cache.isEnabled()) return;
-
-  std::vector<std::vector<unsigned char>> binaries;
-  std::vector<size_t> sizes;
-  if (cache.loadBinaries(binaries, sizes, _dev, data, length, options)) {
-    _bytecode = std::move(binaries[0]);
-  }
-}
-
-void LibraryDirectX::saveToCache(const void* data, size_t length,
-                                 const CompilerOptions& options) const {
-  auto& cache = _dev.binaryCache();
-  if (!cache.isEnabled()) return;
-
-  std::vector<unsigned char*> binaries = {
-      const_cast<unsigned char*>(_bytecode.data())};
-  std::vector<size_t> sizes = {_bytecode.size()};
-  cache.saveBinaries(_dev, binaries, sizes, data, length, options);
-}
-
+// No BinaryCache use: the input is already DXIL, so a cache entry would
+// just be a copy of the caller's data.
 void LibraryDirectX::loadFromData(const void* data, size_t len,
                                   const CompilerOptions& options) {
-  // Try cache first
-  loadFromCache(data, len, options);
-  if (_bytecode.empty()) {
-    _bytecode.resize(len);
-    memcpy(_bytecode.data(), data, len);
-    saveToCache(data, len, options);
-  }
+  auto bytes = reinterpret_cast<const uint8_t*>(data);
+  _bytecode.assign(bytes, bytes + len);
 
   // Parse PSV0 reflection from the DXIL container so lookupFunction can
   // build a matching root signature.

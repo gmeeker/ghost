@@ -90,11 +90,6 @@ class LibraryVulkan : public Library {
   virtual std::vector<uint8_t> getBinary() const override;
 
  private:
-  void loadFromCache(const void* data, size_t length,
-                     const CompilerOptions& options);
-  void saveToCache(const void* data, size_t length,
-                   const CompilerOptions& options) const;
-
   const DeviceVulkan& _dev;
   vk::ptr<VkShaderModule> _module;
   std::vector<uint8_t> _spirvData;

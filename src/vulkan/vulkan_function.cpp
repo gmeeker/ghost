@@ -658,48 +658,10 @@ LibraryVulkan::LibraryVulkan(const DeviceVulkan& dev, bool retainBinary)
 // ~LibraryVulkan: implicit. _module's vk::ptr destructor unloads the
 // shader module.
 
-void LibraryVulkan::loadFromCache(const void* data, size_t length,
-                                  const CompilerOptions& options) {
-  auto& cache = _dev.binaryCache();
-  if (!cache.isEnabled()) return;
-
-  std::vector<std::vector<unsigned char>> binaries;
-  std::vector<size_t> sizes;
-  if (cache.loadBinaries(binaries, sizes, _dev, data, length, options)) {
-    if (!binaries.empty() && !binaries[0].empty()) {
-      VkShaderModuleCreateInfo createInfo = {};
-      createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
-      createInfo.codeSize = binaries[0].size();
-      createInfo.pCode = reinterpret_cast<const uint32_t*>(binaries[0].data());
-
-      if (vkCreateShaderModule(_dev.device, &createInfo, nullptr, &_module) ==
-          VK_SUCCESS) {
-        ghost::vk::reflectSpirv(binaries[0].data(), binaries[0].size(),
-                                _reflection);
-        return;
-      }
-      _module.reset();
-    }
-  }
-}
-
-void LibraryVulkan::saveToCache(const void* data, size_t length,
-                                const CompilerOptions& options) const {
-  auto& cache = _dev.binaryCache();
-  if (!cache.isEnabled()) return;
-
-  std::vector<unsigned char*> binaries = {
-      const_cast<unsigned char*>(static_cast<const unsigned char*>(data))};
-  std::vector<size_t> sizes = {length};
-  cache.saveBinaries(_dev, binaries, sizes, data, length, options);
-}
-
+// No BinaryCache use: the input is already SPIR-V, so a cache entry would
+// just be a copy of the caller's data.
 void LibraryVulkan::loadFromData(const void* data, size_t len,
                                  const CompilerOptions& options) {
-  // Try cache first
-  loadFromCache(data, len, options);
-  if ((VkShaderModule)_module != VK_NULL_HANDLE) return;
-
   // SPIR-V data must be uint32-aligned
   VkShaderModuleCreateInfo createInfo = {};
   createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
@@ -716,8 +678,6 @@ void LibraryVulkan::loadFromData(const void* data, size_t len,
     auto bytes = reinterpret_cast<const uint8_t*>(data);
     _spirvData.assign(bytes, bytes + len);
   }
-
-  saveToCache(data, len, options);
 }
 
 ghost::Function LibraryVulkan::lookupFunction(const std::string& name) const {

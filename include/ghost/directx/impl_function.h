@@ -80,11 +80,6 @@ class LibraryDirectX : public Library {
   virtual std::vector<uint8_t> getBinary() const override;
 
  private:
-  void loadFromCache(const void* data, size_t length,
-                     const CompilerOptions& options);
-  void saveToCache(const void* data, size_t length,
-                   const CompilerOptions& options) const;
-
   const DeviceDirectX& _dev;
   std::vector<uint8_t> _bytecode;
   ghost::dx::ReflectedDxilShader _reflection;

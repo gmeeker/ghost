@@ -31,9 +31,10 @@ namespace fs = std::filesystem;
 // On-disk BinaryCache tests
 //
 // These exercise BinaryCache::saveBinaries() / loadBinaries() — the disk
-// cache used by every binary backend (CUDA cubin, OpenCL device binary,
-// Vulkan SPIR-V, DirectX DXIL). Metal does not use this path at all: pipeline
-// compilation goes through the OS shader cache, so it writes nothing here.
+// cache used by the backends that compile (CUDA cubin, OpenCL device binary).
+// Metal does not use this path at all: pipeline compilation goes through the
+// OS shader cache. Vulkan and DirectX take precompiled SPIR-V / DXIL, so they
+// have nothing to cache either.
 //
 // Regression coverage for two historical bugs in binary_cache.cpp:
 //   * saveBinaries hashed/wrote &binaries[i] (address of an 8-byte pointer
@@ -188,6 +189,64 @@ TEST_P(BinaryCacheTest, LoadMissOnEmptyCache) {
                                   CompilerOptions()));
 }
 
+// Saving over an existing entry replaces it whole and leaves no staging file.
+TEST_P(BinaryCacheTest, ResaveReplacesEntry) {
+  auto& dev = *device().impl();
+  int count = dev.getAttribute(kDeviceCount).asInt();
+  if (count < 1 || count > 64) GTEST_SKIP();
+
+  ScopedCacheDir dir(this);
+  auto& cache = device().binaryCache();
+  ScopedCachePath guard(cache, dir.path());
+
+  const char key[] = "resave-key";
+  CompilerOptions options;
+  std::vector<std::vector<unsigned char>> blobs(count);
+  std::vector<unsigned char*> ptrs(count);
+  std::vector<size_t> sizes(count);
+  for (unsigned char fill : {0x11, 0x22}) {
+    for (int i = 0; i < count; i++) {
+      blobs[i].assign(300u + fill + i, fill);
+      ptrs[i] = blobs[i].data();
+      sizes[i] = blobs[i].size();
+    }
+    cache.saveBinaries(dev, ptrs, sizes, key, sizeof(key), options);
+    EXPECT_EQ(dir.fileCount(), 1u);
+  }
+
+  std::vector<std::vector<unsigned char>> outBlobs;
+  std::vector<size_t> outSizes;
+  ASSERT_TRUE(
+      cache.loadBinaries(outBlobs, outSizes, dev, key, sizeof(key), options));
+  EXPECT_EQ(outBlobs, blobs);
+}
+
+// A staging file orphaned by a crashed writer is purged after an hour, well
+// before the normal TTL; a fresh one (a save in progress) is left alone.
+TEST_P(BinaryCacheTest, PurgeRemovesStaleStagingFiles) {
+  ScopedCacheDir dir(this);
+  auto& cache = device().binaryCache();
+  ScopedCachePath guard(cache, dir.path());
+
+  fs::create_directories(dir.path());
+  fs::path stale = dir.path() / "abc.tmp-stale";
+  fs::path fresh = dir.path() / "abc.tmp-fresh";
+  fs::path entry = dir.path() / "abc";
+  for (const auto& p : {stale, fresh, entry}) {
+    FILE* f = fopen(p.string().c_str(), "wb");
+    ASSERT_NE(f, nullptr);
+    fclose(f);
+  }
+  auto twoHoursAgo = fs::file_time_type::clock::now() - std::chrono::hours(2);
+  fs::last_write_time(stale, twoHoursAgo);
+  fs::last_write_time(entry, twoHoursAgo);
+
+  device().purgeBinaries(30);
+  EXPECT_FALSE(fs::exists(stale));
+  EXPECT_TRUE(fs::exists(fresh));
+  EXPECT_TRUE(fs::exists(entry));
+}
+
 GHOST_INSTANTIATE_BACKEND_TESTS(BinaryCacheTest);
 
 // ---------------------------------------------------------------------------
@@ -206,16 +265,19 @@ TEST_P(BinaryCacheKernelTest, CompilePopulatesCacheAndReuses) {
   ScopedCachePath guard(cache, dir.path());
   ASSERT_TRUE(cache.isEnabled());
 
-  // First compile: should write a cache entry to disk. Metal is the exception
-  // -- it compiles pipelines through the OS shader cache and keeps nothing of
-  // its own in cachePath.
+  // First compile: should write a cache entry to disk. Exceptions: Metal
+  // compiles pipelines through the OS shader cache, and Vulkan / DirectX
+  // take precompiled SPIR-V / DXIL, so none of them keep anything in
+  // cachePath.
   {
     auto lib = device().loadLibraryFromText(src);
     auto fn = lib.lookupFunction("mult_const_f");
     EXPECT_NE(fn.impl().get(), nullptr);
   }
-  if (backend() == Backend::Metal) {
-    EXPECT_EQ(dir.fileCount(), 0u) << "Metal should not write a binary cache";
+  if (backend() == Backend::Metal || backend() == Backend::Vulkan ||
+      backend() == Backend::DirectX) {
+    EXPECT_EQ(dir.fileCount(), 0u)
+        << BackendName(backend()) << " should not write a binary cache";
   } else {
     EXPECT_GT(dir.fileCount(), 0u)
         << "first compile should populate the on-disk cache";

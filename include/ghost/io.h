@@ -45,11 +45,14 @@ class FileWrapper {
   ~FileWrapper() { close(); }
 
   /// @brief Close the file handle if open, setting it to @c nullptr.
-  void close() {
+  /// @return @c false if buffered data could not be flushed to the file.
+  bool close() {
+    bool ok = true;
     if (_fp) {
-      fclose(_fp);
+      ok = fclose(_fp) == 0;
       _fp = nullptr;
     }
+    return ok;
   }
 
   /// @brief Read exactly @p len bytes from the file.
