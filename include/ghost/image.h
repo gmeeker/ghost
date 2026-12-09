@@ -113,7 +113,11 @@ enum class AddressMode {
   /// @brief Wrap (repeat) coordinates.
   Wrap,
   /// @brief Mirror coordinates at boundaries.
-  Mirror
+  Mirror,
+  /// @brief Read zero (transparent black) outside the image, instead of the
+  /// edge texel. The equivalent of OpenCL's @c CLK_ADDRESS_CLAMP and Metal's
+  /// @c address::clamp_to_zero.
+  Border
 };
 
 /// @brief Describes how an image should be sampled when bound as a kernel

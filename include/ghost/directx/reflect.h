@@ -69,6 +69,11 @@ struct ReflectedDxilShader {
   /// u → t → b → s so positional argument matching matches typical HLSL
   /// declaration order in compute kernels.
   std::vector<ReflectedResource> resources;
+
+  /// @brief Threads per thread group (HLSL @c numthreads) of a compute
+  /// shader. All zero when the container does not record it (PSV0 older
+  /// than version 2, i.e. a DXIL validator before 1.6).
+  uint32_t numThreads[3] = {0, 0, 0};
 };
 
 /// @brief Reflect a DXIL container by parsing its PSV0 part.

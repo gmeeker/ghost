@@ -28,6 +28,7 @@
 #include <nvrtc.h>
 #endif
 
+#include <algorithm>
 #include <fstream>
 #include <list>
 #include <sstream>
@@ -54,8 +55,22 @@ inline void checkNVRTCError(nvrtcResult err) {
 namespace implementation {
 using namespace cu;
 
+namespace {
+[[noreturn]] void throwDeviceDestroyed(const char* what) {
+  throw std::runtime_error(
+      std::string("CUDA: ") + what +
+      " used after its device was destroyed; libraries and functions must "
+      "be released before the device they were loaded from");
+}
+}  // namespace
+
 FunctionCUDA::FunctionCUDA(const DeviceCUDA& dev, CUfunction k)
-    : kernel(k), _dev(dev) {}
+    : kernel(k), _dev(dev), _devAlive(dev.aliveToken) {}
+
+const DeviceCUDA& FunctionCUDA::dev() const {
+  if (_devAlive.expired()) throwDeviceDestroyed("function");
+  return _dev;
+}
 
 void FunctionCUDA::collectParams(const std::vector<Attribute>& args,
                                  std::vector<void*>& params, size_t& localMem) {
@@ -112,6 +127,10 @@ void FunctionCUDA::collectParams(const std::vector<Attribute>& args,
             case AddressMode::Mirror:
               addressMode = CU_TR_ADDRESS_MODE_MIRROR;
               break;
+            case AddressMode::Border:
+              // lookupTexture leaves borderColor zeroed.
+              addressMode = CU_TR_ADDRESS_MODE_BORDER;
+              break;
           }
           normalizedCoords = s->normalizedCoords;
         }
@@ -143,22 +162,68 @@ void FunctionCUDA::collectParams(const std::vector<Attribute>& args,
   }
 }
 
+void FunctionCUDA::launchDims(const LaunchArgs& launchArgs, size_t grid[3],
+                              size_t block[3]) const {
+  const size_t* global = launchArgs.global_size();
+  if (launchArgs.is_local_defined()) {
+    for (size_t i = 0; i < 3; i++) {
+      block[i] = launchArgs.local_size()[i];
+      grid[i] = launchArgs.count(i);
+    }
+    return;
+  }
+  // No local size given. One thread per block (LaunchArgs' placeholder) is
+  // correct but very slow, so pick a block of about 256 threads: the top of
+  // the 128-256 range NVIDIA's best-practices guide suggests starting from,
+  // and what NVIDIA's OpenCL driver targets when it is left to choose.
+  static const size_t kDefaultBlock[4][3] = {
+      {1, 1, 1}, {256, 1, 1}, {16, 16, 1}, {8, 8, 4}};
+  const size_t* def = kDefaultBlock[std::min<size_t>(launchArgs.dims(), 3)];
+  for (size_t i = 0; i < 3; i++) {
+    // Never wider than the work itself.
+    block[i] = std::max<size_t>(1, std::min(def[i], global[i]));
+  }
+  size_t maxThreads = _maxThreadsPerBlock.load(std::memory_order_relaxed);
+  if (maxThreads == 0) {
+    int v = 0;
+    checkError(cuFuncGetAttribute(&v, CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK,
+                                  kernel));
+    maxThreads = v > 0 ? (size_t)v : 1;
+    _maxThreadsPerBlock.store(maxThreads, std::memory_order_relaxed);
+  }
+  while (block[0] * block[1] * block[2] > maxThreads) {
+    size_t widest = 0;
+    for (size_t i = 1; i < 3; i++) {
+      if (block[i] > block[widest]) widest = i;
+    }
+    block[widest] = (block[widest] + 1) / 2;
+  }
+  // The grid is rounded up, so the kernel must ignore threads past the
+  // global size (as with any local size that does not divide it).
+  for (size_t i = 0; i < 3; i++) {
+    grid[i] = (global[i] + block[i] - 1) / block[i];
+  }
+}
+
 void FunctionCUDA::buildKernelNodeParams(const LaunchArgs& launchArgs,
                                          const std::vector<Attribute>& args,
                                          std::vector<void*>& paramStorage,
                                          CUDA_KERNEL_NODE_PARAMS& out) {
+  (void)dev();  // throws if the device is gone
   size_t local_mem = 0;
   paramStorage.clear();
   collectParams(args, paramStorage, local_mem);
 
   out = {};
   out.func = kernel;
-  out.gridDimX = (unsigned int)launchArgs.count(0);
-  out.gridDimY = (unsigned int)launchArgs.count(1);
-  out.gridDimZ = (unsigned int)launchArgs.count(2);
-  out.blockDimX = (unsigned int)launchArgs.local_size()[0];
-  out.blockDimY = (unsigned int)launchArgs.local_size()[1];
-  out.blockDimZ = (unsigned int)launchArgs.local_size()[2];
+  size_t grid[3], block[3];
+  launchDims(launchArgs, grid, block);
+  out.gridDimX = (unsigned int)grid[0];
+  out.gridDimY = (unsigned int)grid[1];
+  out.gridDimZ = (unsigned int)grid[2];
+  out.blockDimX = (unsigned int)block[0];
+  out.blockDimY = (unsigned int)block[1];
+  out.blockDimZ = (unsigned int)block[2];
   out.sharedMemBytes = (unsigned int)local_mem;
   out.kernelParams = paramStorage.empty() ? nullptr : paramStorage.data();
   out.extra = nullptr;
@@ -173,7 +238,7 @@ void FunctionCUDA::execute(const ghost::Encoder& s,
   std::vector<void*> params;
   // Opportunistic destroy of texture objects parked by dead images whose
   // guarding work has since completed.
-  _dev.reapDeferredTextures();
+  dev().reapDeferredTextures();
 
   collectParams(args, params, local_mem);
   auto stream_impl = static_cast<implementation::StreamCUDA*>(s.impl().get());
@@ -210,7 +275,7 @@ void FunctionCUDA::execute(const ghost::Encoder& s,
   if (launchArgs.requiredSubgroupSize() != 0) {
     int warpSize = 0;
     checkError(cuDeviceGetAttribute(&warpSize, CU_DEVICE_ATTRIBUTE_WARP_SIZE,
-                                    _dev.device));
+                                    dev().device));
     if ((int)launchArgs.requiredSubgroupSize() != warpSize) {
       throw std::invalid_argument(
           "CUDA: requiredSubgroupSize must equal warp size (" +
@@ -223,9 +288,11 @@ void FunctionCUDA::execute(const ghost::Encoder& s,
                                        "local_size[2]"};
   unsigned int grid_size[3];
   unsigned int local_size[3];
+  size_t grid[3], block[3];
+  launchDims(launchArgs, grid, block);
   for (size_t i = 0; i < 3; i++) {
-    grid_size[i] = narrowDim(launchArgs.count(i), kDimNames[i]);
-    local_size[i] = narrowDim(launchArgs.local_size()[i], kLocalNames[i]);
+    grid_size[i] = narrowDim(grid[i], kDimNames[i]);
+    local_size[i] = narrowDim(block[i], kLocalNames[i]);
   }
   // CUDA caps a block's shared memory at 48 KB unless the function explicitly
   // opts into the larger per-block budget (sm_80/90 ~164 KB, sm_86 ~100 KB,
@@ -261,6 +328,7 @@ void FunctionCUDA::execute(const ghost::Encoder& s,
 }
 
 Attribute FunctionCUDA::getAttribute(FunctionAttributeId what) const {
+  (void)dev();  // throws if the device is gone
   switch (what) {
     case kFunctionLocalMemory: {
       int bytes;
@@ -276,8 +344,8 @@ Attribute FunctionCUDA::getAttribute(FunctionAttributeId what) const {
     }
     case kFunctionThreadWidth: {
       int v;
-      checkError(
-          cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_WARP_SIZE, _dev.device));
+      checkError(cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_WARP_SIZE,
+                                      dev().device));
       return v;
     }
     case kFunctionMaxThreads: {
@@ -290,8 +358,8 @@ Attribute FunctionCUDA::getAttribute(FunctionAttributeId what) const {
       return Attribute(0, 0, 0);
     case kFunctionPreferredWorkMultiple: {
       int v;
-      checkError(
-          cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_WARP_SIZE, _dev.device));
+      checkError(cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_WARP_SIZE,
+                                      dev().device));
       return v;
     }
     case kFunctionNumRegisters: {
@@ -318,6 +386,7 @@ Attribute FunctionCUDA::getAttribute(FunctionAttributeId what) const {
 
 void FunctionCUDA::setAttribute(FunctionAttributeId what,
                                 const Attribute& value) {
+  (void)dev();  // throws if the device is gone
   switch (what) {
     case kFunctionPreferredSharedMemoryCarveout:
       // 0..100 (% of unified L1/shared given to shared), or -1 for the driver
@@ -354,12 +423,31 @@ void FunctionCUDA::setAttribute(FunctionAttributeId what,
 uint32_t FunctionCUDA::preferredSubgroupSize() const {
   int v = 0;
   checkError(
-      cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_WARP_SIZE, _dev.device));
+      cuDeviceGetAttribute(&v, CU_DEVICE_ATTRIBUTE_WARP_SIZE, dev().device));
   return (uint32_t)v;
 }
 
 LibraryCUDA::LibraryCUDA(const DeviceCUDA& dev, bool retainBinary)
-    : Library(retainBinary), program(0), _dev(dev) {}
+    : Library(retainBinary),
+      program(0),
+      _dev(dev),
+      _devAlive(dev.aliveToken),
+      _devOwnsContext(dev.context.owned()) {}
+
+LibraryCUDA::~LibraryCUDA() {
+  if (!_devAlive.expired()) return;  // normal case: program unloads itself
+  // The device is gone. Take the handle so the cu::ptr release path cannot
+  // stash a failure that would be rethrown from an unrelated Ghost call.
+  CUmodule module = program.release();
+  // A context the device owned was destroyed with it, and the module with
+  // the context. A shared context may still be alive: unload best-effort.
+  if (module && !_devOwnsContext) (void)cuModuleUnload(module);
+}
+
+const DeviceCUDA& LibraryCUDA::dev() const {
+  if (_devAlive.expired()) throwDeviceDestroyed("library");
+  return _dev;
+}
 
 void LibraryCUDA::loadFromText(const std::string& text,
                                const CompilerOptions& options) {
@@ -395,8 +483,8 @@ void LibraryCUDA::loadFromText(const std::string& text,
   // If we want PTX:
   // gpu_arch << "--gpu-architecture=compute_" << _dev.computeCapability.major
   //          << "0";
-  gpu_arch << "--gpu-architecture=sm_" << _dev.computeCapability.major
-           << _dev.computeCapability.minor;
+  gpu_arch << "--gpu-architecture=sm_" << dev().computeCapability.major
+           << dev().computeCapability.minor;
   optStrings.push_back(gpu_arch.str());
   for (auto& arg : options.arguments) {
     optStrings.push_back(arg);
@@ -529,8 +617,8 @@ void LibraryCUDA::loadFromCache(const void* data, size_t length,
                                 const CompilerOptions& options) {
   std::vector<std::vector<unsigned char>> binaries;
   std::vector<size_t> sizes;
-  if (_dev.binaryCache().loadBinaries(binaries, sizes, _dev, data, length,
-                                      options)) {
+  if (dev().binaryCache().loadBinaries(binaries, sizes, dev(), data, length,
+                                       options)) {
     loadFromBinary(&binaries[0][0]);
   }
 }
@@ -538,25 +626,28 @@ void LibraryCUDA::loadFromCache(const void* data, size_t length,
 void LibraryCUDA::saveToCache(void* binary, size_t binarySize, const void* data,
                               size_t length,
                               const CompilerOptions& options) const {
-  if (!_dev.binaryCache().isEnabled()) return;
+  if (!dev().binaryCache().isEnabled()) return;
   std::vector<size_t> sizes = {binarySize};
   std::vector<unsigned char*> binaries = {
       reinterpret_cast<unsigned char*>(binary)};
 
-  _dev.binaryCache().saveBinaries(_dev, binaries, sizes, data, length, options);
+  dev().binaryCache().saveBinaries(dev(), binaries, sizes, data, length,
+                                   options);
 }
 
 ghost::Function LibraryCUDA::lookupFunction(const std::string& name) const {
+  const DeviceCUDA& device = dev();  // throws if the device is gone
   CUresult err;
   CUfunction kernel;
   err = cuModuleGetFunction(&kernel, program.get(), name.c_str());
   checkError(err);
-  auto f = std::make_shared<FunctionCUDA>(_dev, kernel);
+  auto f = std::make_shared<FunctionCUDA>(device, kernel);
   return ghost::Function(f);
 }
 
 void LibraryCUDA::setGlobals(
     const std::vector<std::pair<std::string, Attribute>>& globals) {
+  (void)dev();  // throws if the device is gone
   for (auto& g : globals) {
     CUdeviceptr dptr;
     size_t dsize;

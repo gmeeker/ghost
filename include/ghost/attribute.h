@@ -383,6 +383,13 @@ class Attribute {
     return *this;
   }
 
+  /// @brief Set the address mode to border: reads outside the image return
+  /// zero.
+  Attribute& border() {
+    if (_sampler) _sampler->address = AddressMode::Border;
+    return *this;
+  }
+
   /// @brief Enable or disable normalized coordinates.
   Attribute& normalized(bool enable = true) {
     if (_sampler) _sampler->normalizedCoords = enable;

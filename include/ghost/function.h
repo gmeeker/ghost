@@ -32,7 +32,21 @@ namespace ghost {
 /// args.global_size(512, 512).local_size(16, 16);    // 2D
 /// @endcode
 ///
-/// If local_size is not explicitly set, the backend chooses a default.
+/// @c global_size is always a number of threads. If local_size is not
+/// explicitly set, the backend chooses the group size:
+/// - OpenCL leaves the choice to the driver.
+/// - CUDA uses a block of about 256 threads (256, 16x16 or 8x8x4 for 1, 2 or
+///   3 dimensions).
+/// - Metal uses the pipeline's @c threadExecutionWidth by as many rows as it
+///   allows for 2 dimensions, and about 256 threads otherwise.
+/// - Vulkan and DirectX use the size compiled into the shader (GLSL
+///   @c local_size_x/y/z, HLSL @c numthreads), read from the binary. On these
+///   two backends an explicit local_size does not change the shader's size:
+///   it must state it, and only determines the number of groups dispatched.
+///
+/// Except on OpenCL, a launch without a local size rounds the number of
+/// groups up, like any local size that does not divide the global size, so
+/// the kernel must ignore threads whose index is past the global size.
 ///
 /// Sizes are stored as @c size_t so very large 1D dispatches (>2^32 elements)
 /// are expressible. Backends that take 32-bit dispatch dimensions natively
@@ -196,6 +210,9 @@ class LaunchArgs {
 /// so the underlying compiled module (CUmodule, cl_program, VkShaderModule,
 /// dlopened .so, etc.) stays alive for as long as any Function from it is
 /// in use, even if the user drops the Library wrapper.
+///
+/// A Function does not keep its Device alive: like its Library, it must be
+/// released before the Device it came from (see Library).
 class Function {
  public:
   /// @brief Construct from a backend implementation.
@@ -330,6 +347,20 @@ class Function {
 /// obtain individual kernels, lookupSpecializedFunction() to create function
 /// specializations with compile-time constant values (Metal, Vulkan), or
 /// setGlobals() to set named global constants (CUDA, OpenCL).
+///
+/// **Lifetime.** A Library and the Functions looked up from it belong to the
+/// Device that loaded them and must be released before that Device is
+/// destroyed. They do not keep the Device alive (so a forgotten kernel cache
+/// cannot pin a GPU context), and using or releasing them afterwards is not
+/// supported: most backends hold a plain reference to the device. A cache of
+/// compiled kernels should therefore be owned by, or torn down with, the
+/// object that owns the Device, rather than evicted lazily once the Device is
+/// found to be gone.
+///
+/// The CUDA backend detects the mistake: using such a Library or Function
+/// throws a @c std::runtime_error that says so, and releasing one is a no-op
+/// rather than a driver error surfacing from a later, unrelated call. Other
+/// backends give no such diagnostic.
 class Library {
  public:
   /// @brief Construct from a backend implementation.

@@ -17,6 +17,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <string>
 #include <vector>
 
 namespace ghost {
@@ -56,10 +57,29 @@ struct ReflectedPushConstants {
   uint32_t size = 0;
 };
 
+/// @brief A compute entry point and the workgroup size compiled into it.
+struct ReflectedEntryPoint {
+  std::string name;
+  /// @brief Threads per workgroup (GLSL @c local_size_x/y/z, HLSL
+  /// @c numthreads). All zero when it is not a plain constant in the module
+  /// (it is set through specialization constants), i.e. unknown here.
+  uint32_t localSize[3] = {0, 0, 0};
+};
+
 /// @brief Output of @c reflectSpirv — what the shader needs from the host.
 struct ReflectedShader {
   std::vector<ReflectedBinding> bindings;  ///< sorted by (set, binding)
   ReflectedPushConstants pushConstants;
+  std::vector<ReflectedEntryPoint> entryPoints;  ///< compute entry points
+
+  /// @brief The workgroup size of entry point @p name, or null if there is
+  /// no such compute entry point or its size is unknown.
+  const uint32_t* localSize(const std::string& name) const {
+    for (auto& e : entryPoints) {
+      if (e.name == name) return e.localSize[0] ? e.localSize : nullptr;
+    }
+    return nullptr;
+  }
 };
 
 /// @brief Walk a SPIR-V binary and produce a backend-neutral binding layout.

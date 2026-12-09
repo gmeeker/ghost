@@ -17,7 +17,9 @@
 #include <ghost/vulkan/reflect.h>
 
 #include <algorithm>
+#include <string>
 #include <unordered_map>
+#include <vector>
 
 namespace ghost {
 namespace vk {
@@ -39,12 +41,23 @@ constexpr uint32_t kStorageClassStorageBuffer = 12;
 // Decorations
 constexpr uint32_t kDecorationBlock = 2;
 constexpr uint32_t kDecorationBufferBlock = 3;  // legacy SSBO marker
+constexpr uint32_t kDecorationBuiltIn = 11;
 constexpr uint32_t kDecorationNonWritable = 24;
 constexpr uint32_t kDecorationBinding = 33;
 constexpr uint32_t kDecorationDescriptorSet = 34;
 constexpr uint32_t kDecorationOffset = 35;
 
+// Workgroup size
+constexpr uint32_t kExecutionModelGLCompute = 5;
+constexpr uint32_t kExecutionModeLocalSize = 17;
+constexpr uint32_t kExecutionModeLocalSizeId = 38;
+constexpr uint32_t kBuiltInWorkgroupSize = 25;
+
 // Opcodes
+constexpr uint16_t kOpEntryPoint = 15;
+constexpr uint16_t kOpExecutionMode = 16;
+constexpr uint16_t kOpConstantComposite = 44;
+constexpr uint16_t kOpExecutionModeId = 331;
 constexpr uint16_t kOpTypeVoid = 19;
 constexpr uint16_t kOpTypeBool = 20;
 constexpr uint16_t kOpTypeInt = 21;
@@ -114,6 +127,41 @@ struct Walker {
   // to all members of the struct (also HLSL SRV).
   std::unordered_map<uint32_t, bool> nonWritableVars;
   std::unordered_map<uint32_t, bool> nonWritableStructs;
+
+  // Workgroup size. An entry point's size comes from OpExecutionMode
+  // LocalSize (literals) or OpExecutionModeId LocalSizeId (constant ids),
+  // unless a constant decorated BuiltIn WorkgroupSize overrides it for the
+  // whole module (the older encoding).
+  struct EntryInfo {
+    uint32_t id = 0;
+    std::string name;
+    bool hasLiteral = false;
+    uint32_t literal[3] = {0, 0, 0};
+    bool hasIds = false;
+    uint32_t ids[3] = {0, 0, 0};
+  };
+
+  std::vector<EntryInfo> entries;  // compute entry points, in module order
+  std::unordered_map<uint32_t, std::vector<uint32_t>> composites;
+  uint32_t workgroupSizeId = 0;  // id decorated BuiltIn WorkgroupSize
+
+  EntryInfo* entry(uint32_t id) {
+    for (auto& e : entries) {
+      if (e.id == id) return &e;
+    }
+    return nullptr;
+  }
+
+  // Resolve three constant ids to values. False if any is not an OpConstant
+  // (e.g. a specialization constant, whose value is not fixed here).
+  bool resolve(const uint32_t ids[3], uint32_t out[3]) const {
+    for (int i = 0; i < 3; i++) {
+      auto it = constants.find(ids[i]);
+      if (it == constants.end() || it->second == 0) return false;
+      out[i] = it->second;
+    }
+    return true;
+  }
 
   TypeInfo& type(uint32_t id) { return types[id]; }
 
@@ -202,6 +250,7 @@ ResourceKind resolveResourceKind(Walker& w, const VarInfo& v,
 bool reflectSpirv(const void* data, size_t sizeBytes, ReflectedShader& out) {
   out.bindings.clear();
   out.pushConstants = {};
+  out.entryPoints.clear();
 
   if (!data || (sizeBytes % 4) != 0 || sizeBytes < 5 * sizeof(uint32_t)) {
     return false;
@@ -239,7 +288,53 @@ bool reflectSpirv(const void* data, size_t sizeBytes, ReflectedShader& out) {
           w.type(targetId).decoratedBufferBlock = true;
         } else if (decoration == kDecorationNonWritable) {
           w.nonWritableVars[targetId] = true;
+        } else if (decoration == kDecorationBuiltIn && numOperands >= 3 &&
+                   operands[2] == kBuiltInWorkgroupSize) {
+          w.workgroupSizeId = targetId;
         }
+        break;
+      }
+      case kOpEntryPoint: {
+        // execution_model, entry_point_id, name (nul-terminated, packed
+        // little-endian into words), interface ids...
+        if (numOperands < 3) break;
+        if (operands[0] != kExecutionModelGLCompute) break;
+        Walker::EntryInfo e;
+        e.id = operands[1];
+        for (uint16_t k = 2; k < numOperands; k++) {
+          bool done = false;
+          for (int b = 0; b < 4; b++) {
+            char ch = (char)((operands[k] >> (8 * b)) & 0xFFu);
+            if (ch == 0) {
+              done = true;
+              break;
+            }
+            e.name.push_back(ch);
+          }
+          if (done) break;
+        }
+        w.entries.push_back(e);
+        break;
+      }
+      case kOpExecutionMode:
+      case kOpExecutionModeId: {
+        // entry_point_id, mode, operands...
+        if (numOperands < 5) break;
+        Walker::EntryInfo* e = w.entry(operands[0]);
+        if (!e) break;
+        if (operands[1] == kExecutionModeLocalSize) {
+          e->hasLiteral = true;
+          for (int k = 0; k < 3; k++) e->literal[k] = operands[2 + k];
+        } else if (operands[1] == kExecutionModeLocalSizeId) {
+          e->hasIds = true;
+          for (int k = 0; k < 3; k++) e->ids[k] = operands[2 + k];
+        }
+        break;
+      }
+      case kOpConstantComposite: {
+        // result_type, result_id, constituent ids...
+        if (numOperands < 2) break;
+        w.composites[operands[1]].assign(operands + 2, operands + numOperands);
         break;
       }
       case kOpMemberDecorate: {
@@ -416,6 +511,37 @@ bool reflectSpirv(const void* data, size_t sizeBytes, ReflectedShader& out) {
     b.binding = v.binding;
     b.readOnly = ro;
     out.bindings.push_back(b);
+  }
+
+  // Workgroup sizes. A WorkgroupSize-decorated constant applies to every
+  // entry point; if it is not a plain constant composite (it is built from
+  // specialization constants), no size is known.
+  bool moduleSizeKnown = false;
+  uint32_t moduleSize[3] = {0, 0, 0};
+  if (w.workgroupSizeId != 0) {
+    auto cIt = w.composites.find(w.workgroupSizeId);
+    if (cIt != w.composites.end() && cIt->second.size() == 3) {
+      moduleSizeKnown = w.resolve(cIt->second.data(), moduleSize);
+    }
+  }
+  for (auto& e : w.entries) {
+    ReflectedEntryPoint ep;
+    ep.name = e.name;
+    uint32_t size[3] = {0, 0, 0};
+    bool known = false;
+    if (w.workgroupSizeId != 0) {
+      known = moduleSizeKnown;
+      for (int k = 0; k < 3; k++) size[k] = moduleSize[k];
+    } else if (e.hasIds) {
+      known = w.resolve(e.ids, size);
+    } else if (e.hasLiteral) {
+      known = e.literal[0] && e.literal[1] && e.literal[2];
+      for (int k = 0; k < 3; k++) size[k] = e.literal[k];
+    }
+    if (known) {
+      for (int k = 0; k < 3; k++) ep.localSize[k] = size[k];
+    }
+    out.entryPoints.push_back(ep);
   }
 
   std::sort(out.bindings.begin(), out.bindings.end(),

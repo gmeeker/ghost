@@ -57,6 +57,78 @@ TEST_P(KernelTest, FunctionOutlivesLibrary) {
   }
 }
 
+// Regression test (CUDA): a Library/Function that outlives its Device is
+// outside the documented contract, but it must fail cleanly. Releasing the
+// library used to call cuModuleUnload on a module whose context was gone and
+// stash the failure, which was then rethrown from an unrelated Ghost call.
+TEST_P(KernelTest, LibraryOutlivesDeviceFailsCleanly) {
+  if (backend() != Backend::CUDA) GTEST_SKIP() << "CUDA-only test";
+  const char* src = multConstSource();
+  if (!src) GTEST_SKIP();
+
+  try {
+    ghost::detail::drainErrors();  // start from a clean slate
+  } catch (...) {
+  }
+  {
+    Library lib = device().loadLibraryFromText(src);
+    Function fn = lib.lookupFunction("mult_const_f");
+    device_.reset();
+
+    // Use after the device is gone reports the cause, not a driver error.
+    EXPECT_THROW(fn.getAttribute(kFunctionMaxThreads), std::runtime_error);
+    EXPECT_THROW(fn.preferredSubgroupSize(), std::runtime_error);
+    EXPECT_THROW(lib.lookupFunction("mult_const_f"), std::runtime_error);
+    // fn and lib are released here, after their device.
+  }
+  // Nothing was left behind for the next Ghost entry point to rethrow.
+  EXPECT_NO_THROW(ghost::detail::drainErrors());
+  auto next = createDevice(Backend::CUDA);
+  EXPECT_NE(next, nullptr);
+}
+
+// CUDA: a launch without local_size must not run one thread per block (the
+// LaunchArgs placeholder). The backend picks a block of about 256 threads and
+// rounds the grid up to cover the global size.
+TEST_P(KernelTest, DefaultLocalSizeCUDA) {
+  if (backend() != Backend::CUDA) GTEST_SKIP() << "CUDA-only test";
+  const char* src = R"(
+extern "C" __global__ void probe_dims(int* out) {
+    if (blockIdx.x || blockIdx.y || blockIdx.z) return;
+    if (threadIdx.x || threadIdx.y || threadIdx.z) return;
+    out[0] = blockDim.x; out[1] = blockDim.y; out[2] = blockDim.z;
+    out[3] = gridDim.x;  out[4] = gridDim.y;  out[5] = gridDim.z;
+})";
+  Library lib(nullptr);
+  try {
+    lib = device().loadLibraryFromText(src);
+  } catch (const std::exception& e) {
+    GTEST_SKIP() << "Kernel compile failed: " << e.what();
+  }
+  Function fn = lib.lookupFunction("probe_dims");
+  auto outBuf = device().allocateBuffer(6 * sizeof(int32_t));
+
+  auto probe = [&](const LaunchArgs& la) {
+    std::vector<int32_t> dims(6, -1);
+    fn(la, stream())(outBuf);
+    outBuf.copyTo(stream(), dims.data(), 6 * sizeof(int32_t));
+    stream().sync();
+    return dims;
+  };
+  typedef std::vector<int32_t> V;
+
+  EXPECT_EQ(probe(LaunchArgs().global_size(1000)), V({256, 1, 1, 4, 1, 1}));
+  EXPECT_EQ(probe(LaunchArgs().global_size(100, 50)), V({16, 16, 1, 7, 4, 1}));
+  EXPECT_EQ(probe(LaunchArgs().global_size(20, 20, 20)), V({8, 8, 4, 3, 3, 5}));
+  // Never wider than the work itself.
+  EXPECT_EQ(probe(LaunchArgs().global_size(4, 3)), V({4, 3, 1, 1, 1, 1}));
+  // An explicit local size is used exactly as given, including 1.
+  EXPECT_EQ(probe(LaunchArgs().global_size(8).local_size(1)),
+            V({1, 1, 1, 8, 1, 1}));
+  EXPECT_EQ(probe(LaunchArgs().global_size(64, 64).local_size(32, 4)),
+            V({32, 4, 1, 2, 16, 1}));
+}
+
 TEST_P(KernelTest, LookupMissingFunctionThrows) {
   const char* src = multConstSource();
   if (!src) GTEST_SKIP();

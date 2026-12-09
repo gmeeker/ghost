@@ -291,6 +291,13 @@ TEST(AttributeTest, SamplerMirror) {
   EXPECT_EQ(a.sampler()->address, AddressMode::Mirror);
 }
 
+TEST(AttributeTest, SamplerBorder) {
+  Image img;
+  Attribute a = Attribute(img, SamplerDescription{}).border();
+  ASSERT_TRUE(a.sampler().has_value());
+  EXPECT_EQ(a.sampler()->address, AddressMode::Border);
+}
+
 TEST(AttributeTest, SamplerNormalized) {
   Image img;
   Attribute a = Attribute(img, SamplerDescription{}).normalized();

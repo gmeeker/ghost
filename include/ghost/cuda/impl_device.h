@@ -406,6 +406,13 @@ class DeviceCUDA : public Device {
     int major, minor;
   } computeCapability;
 
+  /// @brief Liveness witness held weakly by the libraries and functions
+  /// loaded from this device. It expires when the device is destroyed, so
+  /// that an object which (against the documented contract) outlives its
+  /// device can tell, instead of reading through a dangling reference or
+  /// handing a dead context's handle to the driver.
+  std::shared_ptr<void> aliveToken = std::make_shared<char>(0);
+
   DeviceCUDA(const SharedContext& share);
   DeviceCUDA(const GpuInfo& info);
   DeviceCUDA(int deviceOrdinal);

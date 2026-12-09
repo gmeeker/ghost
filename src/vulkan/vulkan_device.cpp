@@ -1742,6 +1742,9 @@ VkSampler DeviceVulkan::getOrCreateSampler(
         return VK_SAMPLER_ADDRESS_MODE_REPEAT;
       case AddressMode::Mirror:
         return VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT;
+      case AddressMode::Border:
+        // Paired with the transparent-black borderColor set below.
+        return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
     }
     return VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   };
@@ -1759,9 +1762,10 @@ VkSampler DeviceVulkan::getOrCreateSampler(
   info.mipmapMode = (desc.filter == FilterMode::Linear && !unnormalized)
                         ? VK_SAMPLER_MIPMAP_MODE_LINEAR
                         : VK_SAMPLER_MIPMAP_MODE_NEAREST;
-  VkSamplerAddressMode addr = unnormalized
-                                  ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-                                  : toAddress(desc.address);
+  // Unnormalized coordinates only permit the two clamp modes.
+  VkSamplerAddressMode addr = toAddress(desc.address);
+  if (unnormalized && addr != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER)
+    addr = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
   info.addressModeU = addr;
   info.addressModeV = addr;
   info.addressModeW = addr;

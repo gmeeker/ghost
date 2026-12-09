@@ -372,3 +372,20 @@ TEST(PreferredDeviceTest, PreferredWithBackendFilter) {
   // No assertion on value — hardware-dependent.
   (void)best;
 }
+
+// An OpenCL error code without a name must still be identifiable from what():
+// NVIDIA's -9999 (out-of-bounds buffer access) used to read just "Unknown".
+#if WITH_OPENCL
+#include <ghost/opencl/exception.h>
+
+TEST(OpenCLErrorTest, UnnamedCodesCarryTheNumber) {
+  EXPECT_STREQ(ghost::opencl::runtime_error(-5).what(), "CL_OUT_OF_RESOURCES");
+  EXPECT_STREQ(ghost::opencl::runtime_error(-12345).what(),
+               "OpenCL error -12345");
+  ghost::opencl::runtime_error nv(-9999);
+  EXPECT_EQ(nv.error(), -9999);
+  EXPECT_NE(std::string(nv.what()).find("-9999"), std::string::npos);
+  EXPECT_NE(std::string(nv.what()).find("illegal read or write"),
+            std::string::npos);
+}
+#endif

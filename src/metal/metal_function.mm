@@ -262,11 +262,63 @@ void FunctionMetal::execute(const ghost::Encoder &s,
     }
   }
 
-  MTLSize threadgroupCount = {launchArgs.count(0), launchArgs.count(1),
-                              launchArgs.count(2)};
   MTLSize threadgroupSize = {launchArgs.local_size()[0],
                              launchArgs.local_size()[1],
                              launchArgs.local_size()[2]};
+  if (!launchArgs.is_local_defined()) {
+    // No local size given. One thread per threadgroup (LaunchArgs'
+    // placeholder) is correct but very slow, so choose one from the
+    // pipeline: for 2D, Apple's recommended threadExecutionWidth wide by as
+    // many rows as the pipeline allows; otherwise about 256 threads.
+    NSUInteger width = pipeline.get().threadExecutionWidth;
+    NSUInteger maxTotal = pipeline.get().maxTotalThreadsPerThreadgroup;
+    if (width == 0)
+      width = 1;
+    if (maxTotal < width)
+      maxTotal = width;
+    switch (launchArgs.dims()) {
+    case 1: {
+      NSUInteger n = std::min<NSUInteger>(maxTotal, 256);
+      threadgroupSize =
+          MTLSizeMake(std::max<NSUInteger>(n / width, 1) * width, 1, 1);
+      break;
+    }
+    case 2:
+      threadgroupSize = MTLSizeMake(width, maxTotal / width, 1);
+      break;
+    case 3:
+      threadgroupSize = MTLSizeMake(8, 8, 4);
+      break;
+    default:
+      break;
+    }
+    // Never larger than the work itself, nor than the pipeline's limit.
+    const size_t *global = launchArgs.global_size();
+    threadgroupSize.width = std::max<NSUInteger>(
+        1, std::min<NSUInteger>(threadgroupSize.width, global[0]));
+    threadgroupSize.height = std::max<NSUInteger>(
+        1, std::min<NSUInteger>(threadgroupSize.height, global[1]));
+    threadgroupSize.depth = std::max<NSUInteger>(
+        1, std::min<NSUInteger>(threadgroupSize.depth, global[2]));
+    while (threadgroupSize.width * threadgroupSize.height *
+               threadgroupSize.depth >
+           maxTotal) {
+      if (threadgroupSize.depth > 1) {
+        threadgroupSize.depth = (threadgroupSize.depth + 1) / 2;
+      } else if (threadgroupSize.height > 1) {
+        threadgroupSize.height = (threadgroupSize.height + 1) / 2;
+      } else {
+        threadgroupSize.width = (threadgroupSize.width + 1) / 2;
+      }
+    }
+  }
+  // The count is rounded up, so the kernel must ignore threads past the
+  // global size (as with any local size that does not divide it).
+  const size_t *globalSize = launchArgs.global_size();
+  MTLSize threadgroupCount = {
+      (globalSize[0] + threadgroupSize.width - 1) / threadgroupSize.width,
+      (globalSize[1] + threadgroupSize.height - 1) / threadgroupSize.height,
+      (globalSize[2] + threadgroupSize.depth - 1) / threadgroupSize.depth};
   [computeEncoder dispatchThreadgroups:threadgroupCount
                  threadsPerThreadgroup:threadgroupSize];
 }

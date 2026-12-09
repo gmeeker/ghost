@@ -29,6 +29,8 @@ class runtime_error : public std::runtime_error {
  public:
   runtime_error(int err);
   int32_t error() const noexcept;
+  /// @brief Name of a known error code; @c "Unknown" for one without a name
+  /// (what() then carries the number instead).
   static const char* errorString(int32_t err);
 };
 

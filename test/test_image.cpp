@@ -552,4 +552,66 @@ TEST_P(ImageKernelTest, SharedImageKernelSampleDropBeforeSync) {
   runSampleTest(/*tightPacking=*/false, /*dropBeforeSync=*/true);
 }
 
+// AddressMode::Border: a read outside the image returns zero, where the
+// default Clamp returns the edge texel. CUDA-only: it is the kernel backend
+// that takes its sampler from the Attribute (OpenCL and Metal declare theirs
+// in the kernel source).
+TEST_P(ImageKernelTest, SamplerBorderReadsZeroOutsideImage) {
+  if (backend() != Backend::CUDA) GTEST_SKIP() << "CUDA-only test";
+  const char* src = R"(
+extern "C" __global__ void sample_shifted(float* out, cudaTextureObject_t img,
+                                          int W, int H, int dx) {
+    int x = threadIdx.x + blockIdx.x * blockDim.x;
+    int y = threadIdx.y + blockIdx.y * blockDim.y;
+    if (x >= W || y >= H) return;
+    out[y * W + x] =
+        tex2D<float>(img, (float)(x + dx) + 0.5f, (float)y + 0.5f);
+})";
+  const int W = 32, H = 4, kShift = 3;
+  const size_t pixelCount = static_cast<size_t>(W) * static_cast<size_t>(H);
+  const size_t dataSize = pixelCount * sizeof(float);
+
+  ImageDescription descr(Size3(W, H, 1), PixelOrder_RGBA, DataType_Float,
+                         Stride2(0, 0));
+  descr.channels = 1;
+  auto buf = device().allocateBuffer(dataSize);
+  Image img = device().sharedImage(descr, buf);
+
+  std::vector<float> input(pixelCount);
+  for (size_t i = 0; i < pixelCount; i++)
+    input[i] = static_cast<float>(i + 1);  // all non-zero
+  buf.copy(stream(), input.data(), dataSize);
+
+  Library lib = device().loadLibraryFromText(src);
+  Function fn = lib.lookupFunction("sample_shifted");
+  auto outBuf = device().allocateBuffer(dataSize);
+  LaunchArgs la;
+  la.global_size(static_cast<size_t>(W), static_cast<size_t>(H))
+      .local_size(16, 4);
+
+  auto run = [&](Attribute sampled) {
+    std::vector<float> output(pixelCount, -1.0f);
+    fn(la, stream())(outBuf, sampled, static_cast<int32_t>(W),
+                     static_cast<int32_t>(H), static_cast<int32_t>(kShift));
+    outBuf.copyTo(stream(), output.data(), dataSize);
+    stream().sync();
+    return output;
+  };
+
+  std::vector<float> border =
+      run(Attribute(img, SamplerDescription{}).border());
+  std::vector<float> clamp = run(Attribute(img, SamplerDescription{}).clamp());
+  for (int y = 0; y < H; y++) {
+    for (int x = 0; x < W; x++) {
+      size_t i = static_cast<size_t>(y) * W + x;
+      bool inside = x + kShift < W;
+      float edge = input[static_cast<size_t>(y) * W + (W - 1)];
+      EXPECT_FLOAT_EQ(border[i], inside ? input[i + kShift] : 0.0f)
+          << "border x=" << x << " y=" << y;
+      EXPECT_FLOAT_EQ(clamp[i], inside ? input[i + kShift] : edge)
+          << "clamp x=" << x << " y=" << y;
+    }
+  }
+}
+
 GHOST_INSTANTIATE_KERNEL_TESTS(ImageKernelTest);

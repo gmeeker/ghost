@@ -51,7 +51,8 @@ class FunctionDirectX : public Function {
   FunctionDirectX(const DeviceDirectX& dev,
                   Microsoft::WRL::ComPtr<ID3D12PipelineState> pso,
                   Microsoft::WRL::ComPtr<ID3D12RootSignature> rootSig,
-                  std::vector<RootSlot> slots);
+                  std::vector<RootSlot> slots,
+                  const uint32_t numThreads[3] = nullptr);
   ~FunctionDirectX();
 
   virtual void execute(const ghost::Encoder& s, const LaunchArgs& launchArgs,
@@ -66,6 +67,9 @@ class FunctionDirectX : public Function {
   Microsoft::WRL::ComPtr<ID3D12PipelineState> _pso;
   Microsoft::WRL::ComPtr<ID3D12RootSignature> _rootSignature;
   std::vector<RootSlot> _slots;
+  // Threads per thread group compiled into the shader; all zero when
+  // unknown (see ReflectedDxilShader::numThreads).
+  uint32_t _numThreads[3] = {0, 0, 0};
 };
 
 class LibraryDirectX : public Library {

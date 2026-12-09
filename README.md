@@ -168,6 +168,8 @@ auto lib = device.loadLibraryFromFile("kernels.spv");
 auto kernel = lib.lookupFunction("my_kernel");
 ```
 
+A `Function` keeps its `Library` alive, but neither keeps the `Device` alive. Release libraries and functions before the device they were loaded from; a kernel cache should be torn down with its device rather than evicted after the device is gone. Using them afterwards is not supported (CUDA reports it with a clear exception; other backends do not check).
+
 #### Kernel Specialization with KernelSource
 
 `KernelSource` stores kernel source text or pre-compiled binary data and

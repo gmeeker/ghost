@@ -42,6 +42,9 @@ FunctionVulkan::FunctionVulkan(const DeviceVulkan& dev, VkShaderModule module,
       _pipelineLayout(dev.device),
       _pipeline(dev.device),
       _pipelineCreated(false) {
+  if (const uint32_t* ls = _reflection.localSize(_entryPoint)) {
+    for (int i = 0; i < 3; i++) _localSize[i] = ls[i];
+  }
   createPipeline();
 }
 
@@ -56,6 +59,11 @@ FunctionVulkan::FunctionVulkan(const DeviceVulkan& dev, VkShaderModule module,
       _pipelineLayout(dev.device),
       _pipeline(dev.device),
       _pipelineCreated(false) {
+  // Safe for a specialized function too: reflection reports a size only
+  // when it is a plain constant, never one set by specialization constants.
+  if (const uint32_t* ls = _reflection.localSize(_entryPoint)) {
+    for (int i = 0; i < 3; i++) _localSize[i] = ls[i];
+  }
   buildSpecializationData(specConstants);
   createPipeline();
 }
@@ -591,14 +599,29 @@ void FunctionVulkan::execute(const ghost::Encoder& s,
     throw ghost::unsupported_error();
   }
 
+  // vkCmdDispatch takes a workgroup count; the workgroup size is fixed in
+  // the shader. With an explicit local_size, divide by that (the caller's
+  // statement of the shader's size). Without one, divide by the size read
+  // from the shader, so that global_size means threads, as on every other
+  // backend, rather than dispatching one whole workgroup per element. The
+  // count is rounded up, so the kernel must ignore threads past the global
+  // size. If the shader's size is unknown this falls back to a size of 1.
+  size_t groups[3];
+  for (size_t i = 0; i < 3; i++) {
+    size_t local = launchArgs.local_size()[i];
+    if (!launchArgs.is_local_defined() && _localSize[0] != 0) {
+      local = _localSize[i];
+    }
+    groups[i] = (launchArgs.global_size()[i] + local - 1) / local;
+  }
   uint32_t gx = launchArgs.dims() >= 1
-                    ? narrowDim(launchArgs.count(0), "global_size[0] / count")
+                    ? narrowDim(groups[0], "global_size[0] / count")
                     : 1;
   uint32_t gy = launchArgs.dims() >= 2
-                    ? narrowDim(launchArgs.count(1), "global_size[1] / count")
+                    ? narrowDim(groups[1], "global_size[1] / count")
                     : 1;
   uint32_t gz = launchArgs.dims() >= 3
-                    ? narrowDim(launchArgs.count(2), "global_size[2] / count")
+                    ? narrowDim(groups[2], "global_size[2] / count")
                     : 1;
   vkCmdDispatch(stream.commandBuffer, gx, gy, gz);
 

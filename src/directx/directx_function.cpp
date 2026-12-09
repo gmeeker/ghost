@@ -87,8 +87,13 @@ bool appendScalarBytes(const Attribute& a, std::vector<uint8_t>& out) {
 FunctionDirectX::FunctionDirectX(const DeviceDirectX& dev,
                                  ComPtr<ID3D12PipelineState> pso,
                                  ComPtr<ID3D12RootSignature> rootSig,
-                                 std::vector<RootSlot> slots)
-    : _dev(dev), _pso(pso), _rootSignature(rootSig), _slots(std::move(slots)) {}
+                                 std::vector<RootSlot> slots,
+                                 const uint32_t numThreads[3])
+    : _dev(dev), _pso(pso), _rootSignature(rootSig), _slots(std::move(slots)) {
+  if (numThreads) {
+    for (int i = 0; i < 3; i++) _numThreads[i] = numThreads[i];
+  }
+}
 
 FunctionDirectX::~FunctionDirectX() {}
 
@@ -171,6 +176,9 @@ void FunctionDirectX::execute(const ghost::Encoder& s,
             return D3D12_TEXTURE_ADDRESS_MODE_WRAP;
           case AddressMode::Mirror:
             return D3D12_TEXTURE_ADDRESS_MODE_MIRROR;
+          case AddressMode::Border:
+            // sDesc is zero-initialized, so BorderColor is transparent black.
+            return D3D12_TEXTURE_ADDRESS_MODE_BORDER;
         }
         return D3D12_TEXTURE_ADDRESS_MODE_CLAMP;
       };
@@ -339,14 +347,29 @@ void FunctionDirectX::execute(const ghost::Encoder& s,
   }
 
   // Dispatch compute work
+  // Dispatch takes a thread-group count; the group size is fixed in the
+  // shader. With an explicit local_size, divide by that (the caller's
+  // statement of the shader's size). Without one, divide by the size read
+  // from the shader, so that global_size means threads, as on every other
+  // backend, rather than dispatching one whole group per element. The count
+  // is rounded up, so the kernel must ignore threads past the global size.
+  // If the shader's size is unknown this falls back to a size of 1.
+  size_t groups[3];
+  for (size_t i = 0; i < 3; i++) {
+    size_t local = launchArgs.local_size()[i];
+    if (!launchArgs.is_local_defined() && _numThreads[0] != 0) {
+      local = _numThreads[i];
+    }
+    groups[i] = (launchArgs.global_size()[i] + local - 1) / local;
+  }
   UINT gx = launchArgs.dims() >= 1
-                ? (UINT)narrowDim(launchArgs.count(0), "global_size[0] / count")
+                ? (UINT)narrowDim(groups[0], "global_size[0] / count")
                 : 1;
   UINT gy = launchArgs.dims() >= 2
-                ? (UINT)narrowDim(launchArgs.count(1), "global_size[1] / count")
+                ? (UINT)narrowDim(groups[1], "global_size[1] / count")
                 : 1;
   UINT gz = launchArgs.dims() >= 3
-                ? (UINT)narrowDim(launchArgs.count(2), "global_size[2] / count")
+                ? (UINT)narrowDim(groups[2], "global_size[2] / count")
                 : 1;
   cmdList->Dispatch(gx, gy, gz);
 
@@ -527,8 +550,8 @@ ghost::Function LibraryDirectX::lookupFunction(const std::string& name) const {
   checkHR(
       _dev.device->CreateComputePipelineState(&psoDesc, IID_PPV_ARGS(&pso)));
 
-  return ghost::Function(
-      std::make_shared<FunctionDirectX>(_dev, pso, rootSig, std::move(slots)));
+  return ghost::Function(std::make_shared<FunctionDirectX>(
+      _dev, pso, rootSig, std::move(slots), _reflection.numThreads));
 }
 
 std::vector<uint8_t> LibraryDirectX::getBinary() const { return _bytecode; }

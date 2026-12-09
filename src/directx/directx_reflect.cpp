@@ -71,6 +71,13 @@ namespace {
 constexpr uint32_t kFourCC_DXBC = 0x43425844;  // 'DXBC' little-endian
 constexpr uint32_t kFourCC_PSV0 = 0x30565350;  // 'PSV0' little-endian
 
+// PSVRuntimeInfo layout (DxilPipelineStateValidation.h): Info0 is 24 bytes,
+// Info1 adds 12 (ShaderStage first), Info2 adds NumThreadsX/Y/Z.
+constexpr uint32_t kPSVRuntimeInfo2Size = 48;
+constexpr uint32_t kPSVShaderStageOffset = 24;
+constexpr uint32_t kPSVNumThreadsOffset = 36;
+constexpr uint8_t kPSVShaderKind_Compute = 5;
+
 constexpr uint32_t kPSVResType_Invalid = 0;
 constexpr uint32_t kPSVResType_Sampler = 1;
 constexpr uint32_t kPSVResType_CBV = 2;
@@ -137,6 +144,17 @@ bool parsePSV0(const uint8_t* part, size_t partSize, ReflectedDxilShader& out) {
   uint32_t runtimeInfoSize = rd32(part + off);
   off += 4;
   if (runtimeInfoSize > partSize - off) return false;
+  // PSVRuntimeInfo2 (48 bytes) and later append NumThreadsX/Y/Z after the
+  // 36-byte PSVRuntimeInfo1, whose byte 24 is the shader stage.
+  if (runtimeInfoSize >= kPSVRuntimeInfo2Size &&
+      part[off + kPSVShaderStageOffset] == kPSVShaderKind_Compute) {
+    for (int i = 0; i < 3; i++) {
+      out.numThreads[i] = rd32(part + off + kPSVNumThreadsOffset + 4 * i);
+    }
+    if (!out.numThreads[0] || !out.numThreads[1] || !out.numThreads[2]) {
+      out.numThreads[0] = out.numThreads[1] = out.numThreads[2] = 0;
+    }
+  }
   off += runtimeInfoSize;
   if (off + 4 > partSize) return false;
   uint32_t resCount = rd32(part + off);

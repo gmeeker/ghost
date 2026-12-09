@@ -16,6 +16,9 @@
 
 #include <ghost/opencl/exception.h>
 
+#include <cstring>
+#include <string>
+
 #if __APPLE_CC__
 #include <OpenCL/opencl.h>
 #else
@@ -24,8 +27,24 @@
 
 namespace ghost {
 namespace opencl {
+namespace {
+// Vendor codes outside the Khronos headers.
+// NVIDIA: a kernel read or wrote outside a buffer.
+const int32_t kNvidiaIllegalBufferAccess = -9999;
+
+std::string errorMessage(int32_t err) {
+  if (err == kNvidiaIllegalBufferAccess) {
+    return "OpenCL error -9999 (NVIDIA: illegal read or write to a buffer)";
+  }
+  const char* name = runtime_error::errorString(err);
+  if (name && strcmp(name, "Unknown") != 0) return name;
+  // No name for this code: report the number so it can be looked up.
+  return "OpenCL error " + std::to_string(err);
+}
+}  // namespace
+
 runtime_error::runtime_error(int err)
-    : std::runtime_error(errorString(err)), _err(err) {}
+    : std::runtime_error(errorMessage(err)), _err(err) {}
 
 int32_t runtime_error::error() const noexcept { return _err; }
 

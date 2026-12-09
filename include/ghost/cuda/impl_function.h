@@ -58,7 +58,23 @@ class FunctionCUDA : public Function {
   void collectParams(const std::vector<Attribute>& args,
                      std::vector<void*>& params, size_t& localMem);
 
+  /// @brief Resolve the block (threads per block) and grid (blocks) sizes
+  /// for a launch. An explicit @c local_size is used as given. Without one
+  /// the block defaults to about 256 threads (256 / 16x16 / 8x8x4 for 1/2/3
+  /// dimensions, no larger than the global size or the kernel's limit) and
+  /// the grid is rounded up to cover the global size.
+  void launchDims(const LaunchArgs& launchArgs, size_t grid[3],
+                  size_t block[3]) const;
+
+  /// @brief The owning device. Throws if it has been destroyed.
+  const DeviceCUDA& dev() const;
+
+  // Only dereferenced through dev(), which checks _devAlive first.
   const DeviceCUDA& _dev;
+  std::weak_ptr<void> _devAlive;
+  // CU_FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, queried on first use (0 = not
+  // yet).
+  mutable std::atomic<size_t> _maxThreadsPerBlock{0};
   // High-water mark of the dynamic shared-memory size (bytes) we've already
   // opted this CUfunction into via cuFuncSetAttribute. Lets execute() skip
   // redundant driver calls once a large-enough budget has been granted.
@@ -70,6 +86,10 @@ class LibraryCUDA : public Library {
   cu::ptr<CUmodule> program;
 
   LibraryCUDA(const DeviceCUDA& dev, bool retainBinary = false);
+  /// @brief Unloads the module. If the device has already been destroyed the
+  /// module went with its context, so the handle is dropped without a driver
+  /// call (which would fail and leave an error for an unrelated caller).
+  ~LibraryCUDA() override;
 
   void loadFromText(const std::string& text, const CompilerOptions& options);
   void loadFromData(const void* data, size_t len,
@@ -87,7 +107,16 @@ class LibraryCUDA : public Library {
                      const CompilerOptions& options);
   void saveToCache(void* binary, size_t binarySize, const void* data,
                    size_t length, const CompilerOptions& options) const;
+
+  /// @brief The owning device. Throws if it has been destroyed.
+  const DeviceCUDA& dev() const;
+
+  // Only dereferenced through dev(), which checks _devAlive first.
   const DeviceCUDA& _dev;
+  std::weak_ptr<void> _devAlive;
+  // Whether the device owned its context (false for a shared context, which
+  // can outlive the Ghost device).
+  bool _devOwnsContext;
 };
 }  // namespace implementation
 }  // namespace ghost

@@ -1731,6 +1731,8 @@ DeviceCUDA::DeviceCUDA(int deviceOrdinal) {
 }
 
 DeviceCUDA::~DeviceCUDA() {
+  // Tell libraries and functions that outlive us that the device is gone.
+  aliveToken.reset();
   try {
     // Destroy any parked texture objects before the context goes away.
     reapDeferredTextures(/*waitAll=*/true);

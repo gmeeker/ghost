@@ -66,6 +66,9 @@ class FunctionVulkan : public Function {
   VkShaderModule _module;
   std::string _entryPoint;
   ghost::vk::ReflectedShader _reflection;
+  // Threads per workgroup compiled into the entry point; all zero when
+  // unknown (see ReflectedEntryPoint::localSize).
+  uint32_t _localSize[3] = {0, 0, 0};
 
   std::vector<DescriptorSetInfo> _descriptorSets;
   vk::ptr<VkPipelineLayout> _pipelineLayout;
