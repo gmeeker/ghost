@@ -817,8 +817,39 @@ TEST_P(KernelTest, RequireWrongSubgroupSizeThrows) {
   EXPECT_THROW(fn(la, stream())(outBuf, inBuf, 1.0f), std::exception);
 }
 
-// ---------------------------------------------------------------------------
-// KernelSource — compile-with-defines caching
+// Metal: a local size above the pipeline's maxTotalThreadsPerThreadgroup
+// makes the dispatch silently run nothing, so Ghost must reject it.
+TEST_P(KernelTest, LocalSizeAboveLimitThrowsMetal) {
+  if (backend() != Backend::Metal) GTEST_SKIP() << "Metal-only test";
+  const char* src = multConstSource();
+  if (!src) GTEST_SKIP();
+
+  auto lib = device().loadLibraryFromText(src);
+  auto fn = lib.lookupFunction("mult_const_f");
+  uint32_t maxThreads = fn.getAttribute(kFunctionMaxThreads).asUInt();
+  ASSERT_GT(maxThreads, 0u);
+
+  const size_t N = 4 * (size_t)maxThreads;
+  auto inBuf = device().allocateBuffer(N * sizeof(float));
+  auto outBuf = device().allocateBuffer(N * sizeof(float));
+
+  LaunchArgs tooWide;
+  tooWide.global_size(N).local_size(2 * (size_t)maxThreads);
+  EXPECT_THROW(fn(tooWide, stream())(outBuf, inBuf, 1.0f),
+               std::invalid_argument);
+
+  // Each dimension within the limit, the product above it.
+  LaunchArgs tooMany;
+  tooMany.global_size(N, 2).local_size(maxThreads, 2);
+  EXPECT_THROW(fn(tooMany, stream())(outBuf, inBuf, 1.0f),
+               std::invalid_argument);
+
+  LaunchArgs atLimit;
+  atLimit.global_size(N).local_size(maxThreads);
+  EXPECT_NO_THROW(fn(atLimit, stream())(outBuf, inBuf, 1.0f));
+  stream().sync();
+}
+
 // ---------------------------------------------------------------------------
 
 TEST_P(KernelTest, KernelSourceDefines) {

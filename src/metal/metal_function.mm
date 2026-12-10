@@ -311,6 +311,22 @@ void FunctionMetal::execute(const ghost::Encoder &s,
         threadgroupSize.width = (threadgroupSize.width + 1) / 2;
       }
     }
+  } else {
+    // Metal does not report a threadgroup larger than the pipeline allows:
+    // without the validation layer the dispatch silently runs nothing.
+    NSUInteger maxTotal = pipeline.get().maxTotalThreadsPerThreadgroup;
+    if (threadgroupSize.width == 0 || threadgroupSize.height == 0 ||
+        threadgroupSize.depth == 0 || threadgroupSize.width > maxTotal ||
+        threadgroupSize.height > maxTotal || threadgroupSize.depth > maxTotal ||
+        threadgroupSize.width * threadgroupSize.height * threadgroupSize.depth >
+            maxTotal) {
+      throw std::invalid_argument(
+          "Metal: local_size (" + std::to_string(threadgroupSize.width) + ", " +
+          std::to_string(threadgroupSize.height) + ", " +
+          std::to_string(threadgroupSize.depth) +
+          ") exceeds pipeline maxTotalThreadsPerThreadgroup (" +
+          std::to_string(maxTotal) + ")");
+    }
   }
   // The count is rounded up, so the kernel must ignore threads past the
   // global size (as with any local size that does not divide it).
