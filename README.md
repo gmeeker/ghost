@@ -282,6 +282,35 @@ Notes:
 - A `Stride2(0, 0)` means tight packing: row stride = width x pixelSize bytes, slice stride = rowStride x height. All backends resolve this consistently.
 - `BufferLayout::rowBytes(pixelSize)` and `BufferLayout::sliceBytes(rowBytes)` resolve stride=0 to the computed tight-pack value.
 
+### Pooling Host Memory
+
+Linux and Windows hand out large blocks as fresh pages, so code that takes
+its working memory from `Device::allocateHostMemory` on every render pays for
+the first touch of each page every time. `ghost::PoolAllocator` keeps freed
+blocks for the next request of about the same size:
+
+```cpp
+#include <ghost/pool_allocator.h>
+
+// On top of the host application's allocator (or none):
+auto pool = std::make_shared<ghost::PoolAllocator>(hostAllocator);
+device.setAllocator(pool);
+
+pool->setLimit(512 << 20);  // bytes kept for reuse; default 256 MB
+pool->trim();               // on a low-memory or purge notification
+```
+
+- It is an `Allocator` that wraps another: memory only comes from, and returns
+  to, the wrapped allocator, which still sees every block. Buffers and images
+  pass through unchanged.
+- It is opt in, and the application that owns the device installs it. A
+  library should not, and a host whose allocator already pools has no use for
+  it.
+- Every block it returns is aligned to 64 bytes
+  (`PoolAllocator::kAlignment`).
+- Blocks under 64 KB are not kept. Past the limit, the blocks freed longest
+  ago are returned first.
+
 ### Streams & Synchronization
 
 ```cpp

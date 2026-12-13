@@ -189,6 +189,7 @@ set(GHOST_SOURCES
     src/function.cpp
     src/image.cpp
     src/kernel_source.cpp
+    src/pool_allocator.cpp
     src/sha256.c
     src/cpu/cpu_device.cpp
     src/cpu/cpu_function.cpp
@@ -411,6 +412,7 @@ if(GTest_FOUND)
     test/test_device.cpp
     test/test_image.cpp
     test/test_kernel.cpp
+    test/test_pool_allocator.cpp
     test/test_stream.cpp
     test/test_thread_pool.cpp
   )

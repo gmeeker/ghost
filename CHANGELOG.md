@@ -4,6 +4,14 @@
 
 ### Added
 
+- `ghost::PoolAllocator` (`ghost/pool_allocator.h`) — an `Allocator` that
+  wraps another one (or none) and keeps freed host memory for the next
+  request of the same size class instead of returning it. Removes the
+  first-touch page cost of large per-render allocations on Linux and
+  Windows. Opt in via `Device::setAllocator`; bounded by a byte limit with
+  least-recently-freed eviction, `trim()` for purge notifications, 64-byte
+  alignment on every block. Buffer and image calls forward to the wrapped
+  allocator.
 - `StreamOptions::concurrent` (default `false`) — when `true`, the backend
   skips its per-dispatch barrier (Vulkan `vkCmdPipelineBarrier`, DirectX
   global UAV barrier, Metal serial dispatch type) so successive
