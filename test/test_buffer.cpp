@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #include "ghost_test.h"
 
 using namespace ghost;
@@ -200,14 +202,15 @@ TEST_P(BufferTest, FillPattern) {
 // ---------------------------------------------------------------------------
 
 TEST_P(BufferTest, SubBufferCreation) {
-  auto parent = device().allocateBuffer(1024);
+  const size_t align = device().getAttribute(kDeviceBufferAlignment).asInt();
+  auto parent = device().allocateBuffer(4 * align);
   Buffer sub(nullptr);
   try {
-    sub = parent.createSubBuffer(256, 512);
+    sub = parent.createSubBuffer(align, 2 * align);
   } catch (const ghost::unsupported_error&) {
     GTEST_SKIP() << "Sub-buffers not supported on " << BackendName(backend());
   }
-  EXPECT_EQ(sub.size(), 512u);
+  EXPECT_EQ(sub.size(), 2 * align);
 }
 
 TEST_P(BufferTest, SubBufferAliasing) {
@@ -560,12 +563,15 @@ TEST_P(BufferTest, SubBufferMisalignedOffset) {
 // ---------------------------------------------------------------------------
 
 TEST_P(BufferTest, ConcurrentSubBufferWrites) {
-  auto parent = device().allocateBuffer(1024);
+  // Both are powers of two, so the larger is a valid sub-buffer offset.
+  const size_t half = std::max<size_t>(
+      512, device().getAttribute(kDeviceBufferAlignment).asInt());
+  auto parent = device().allocateBuffer(2 * half);
   Buffer sub1(nullptr), sub2(nullptr);
   try {
     // Two non-overlapping sub-buffers.
-    sub1 = parent.createSubBuffer(0, 512);
-    sub2 = parent.createSubBuffer(512, 512);
+    sub1 = parent.createSubBuffer(0, half);
+    sub2 = parent.createSubBuffer(half, half);
   } catch (const ghost::unsupported_error&) {
     GTEST_SKIP() << "Sub-buffers not supported";
   }
@@ -574,24 +580,24 @@ TEST_P(BufferTest, ConcurrentSubBufferWrites) {
   auto s2 = device().createStream();
 
   // Write different patterns to each sub-buffer on different streams.
-  std::vector<uint8_t> pattern1(512, 0xAA);
-  std::vector<uint8_t> pattern2(512, 0xBB);
+  std::vector<uint8_t> pattern1(half, 0xAA);
+  std::vector<uint8_t> pattern2(half, 0xBB);
 
-  sub1.copy(s1, pattern1.data(), 512);
-  sub2.copy(s2, pattern2.data(), 512);
+  sub1.copy(s1, pattern1.data(), half);
+  sub2.copy(s2, pattern2.data(), half);
 
   s1.sync();
   s2.sync();
 
   // Read back the full parent buffer and verify both regions.
-  std::vector<uint8_t> output(1024, 0);
-  parent.copyTo(stream(), output.data(), 1024);
+  std::vector<uint8_t> output(2 * half, 0);
+  parent.copyTo(stream(), output.data(), 2 * half);
   stream().sync();
 
-  for (size_t i = 0; i < 512; i++) {
+  for (size_t i = 0; i < half; i++) {
     EXPECT_EQ(output[i], 0xAA) << "index " << i;
   }
-  for (size_t i = 512; i < 1024; i++) {
+  for (size_t i = half; i < 2 * half; i++) {
     EXPECT_EQ(output[i], 0xBB) << "index " << i;
   }
 }
