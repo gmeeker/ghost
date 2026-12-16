@@ -570,8 +570,9 @@ using f_cuMemFreeAsync = CUresult(CUDAAPI*)(CUdeviceptr dptr, CUstream hStream);
 class LibCUDAWrapper {
  public:
   static LibCUDAWrapper& getInstance() {
+    // The constructor loads the driver, so this happens exactly once and
+    // concurrent first callers wait for it to finish.
     static LibCUDAWrapper instance;
-    instance.loadCUDAFunctions();
     return instance;
   }
 
@@ -579,7 +580,6 @@ class LibCUDAWrapper {
   LibCUDAWrapper& operator=(const LibCUDAWrapper&) = delete;
 
   void* getCUDAFunction(const char* funcName) {
-    if (m_libHandler == nullptr) openLibCUDA();
 #if defined(_WIN32)
     return GetProcAddress(m_libHandler, funcName);
 #else
@@ -818,7 +818,7 @@ class LibCUDAWrapper {
 #endif
 
  private:
-  LibCUDAWrapper() {}
+  LibCUDAWrapper() { loadCUDAFunctions(); }
 
   ~LibCUDAWrapper() {
 #if defined(_WIN32)
@@ -845,12 +845,10 @@ class LibCUDAWrapper {
   }
 
   void loadCUDAFunctions() {
-    if (m_failed) return;
-    if (m_libHandler == nullptr) openLibCUDA();
-    if (!m_libHandler) {
-      m_failed = true;
-      return;
-    }
+    openLibCUDA();
+    // Without a driver the pointers stay null and every wrapper returns
+    // CUDA_ERROR_NOT_INITIALIZED.
+    if (!m_libHandler) return;
     INIT_FUNCTION(cuGetErrorString);
     INIT_FUNCTION(cuGetErrorName);
     INIT_FUNCTION(cuInit);
@@ -1083,7 +1081,6 @@ class LibCUDAWrapper {
 #else
   void* m_libHandler = nullptr;
 #endif
-  bool m_failed = false;
 };
 }  // namespace
 
